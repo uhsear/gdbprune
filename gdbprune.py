@@ -38,6 +38,9 @@ MODES
                                   checked, when given, in a live plan and in
                                   --export-versions; refused with
                                   --from-versions
+    --allow-unposted              do not look for unposted edits, and let a
+                                  version that holds them be deleted. Off
+                                  by default. Live runs only
     --allow-replica-anchors       let SYNC_SEND / SYNC_RECEIVE replica
                                   system versions be candidates. Off by
                                   default
@@ -63,7 +66,8 @@ SNAPSHOT SCHEMA (format "gdbprune-versions", schema_version 2)
 
 EXIT CODES
     0 clean. 1 the run left work: a delete refused, the pass limit was hit,
-    the table could not be re-read after an applied pass, or a matching
+    the table could not be re-read after an applied pass, a version was held
+    back because it holds unposted edits, or a matching
     version had no readable creation time and was not assessed. A live run
     (plan or --apply) that cannot run exits 1 too, as in 1.0.0. The two
     snapshot modes exit 2 when they cannot run: an invalid snapshot, no
@@ -82,6 +86,12 @@ SAFETY
     system versions (SYNC_SEND..., SYNC_RECEIVE...) are
     never candidates, whatever the pattern, unless --allow-replica-anchors
     is given. Flags cannot be abbreviated.
+
+    A live run holds back a version whose edits were not posted. A state on
+    the version's lineage that changed a table, and that is not on the
+    lineage of its parent or of DEFAULT, is an edit that the delete would
+    lose. --allow-unposted turns the check off. A snapshot does not record
+    states, so a plan from one says that it did not check.
 
     Two connection files can sit side by side, one per database, and a
     version delete runs against whichever one the command names. A live
@@ -106,13 +116,14 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import sys
 import tempfile
 import types
 from collections import namedtuple
 from datetime import datetime, timedelta, timezone
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 # --------------------------------------------------------------------------
 # CONFIGURATION - tunables that are deliberately not command-line flags.
@@ -140,6 +151,40 @@ DEFAULT_PRUNE_DAYS = 7
 
 # Esri's system table holding traditional versions.
 VERSION_TABLE = "sde.SDE_versions"
+
+# One row per version: owner, name, and how many states hold edits that a
+# delete would lose. Such a state is on the version's lineage, changed a table
+# (SDE_mvtables_modified), and is not on the lineage of the parent or of
+# DEFAULT. NULL means the state tables do not describe the version. A state is
+# compared with its own id as well as with the lineage rows, so a lineage that
+# leaves the state itself out cannot hide an edit.
+UNPOSTED_QUERY = """\
+SELECT v.owner, v.name,
+       CASE WHEN s.state_id IS NULL
+              OR (s.state_id <> 0 AND NOT EXISTS
+                  (SELECT 1 FROM sde.SDE_state_lineages l
+                   WHERE l.lineage_name = s.lineage_name))
+            THEN NULL
+            ELSE (SELECT COUNT(DISTINCT m.state_id)
+                  FROM sde.SDE_mvtables_modified m
+                  WHERE (m.state_id = s.state_id OR EXISTS
+                         (SELECT 1 FROM sde.SDE_state_lineages l
+                          WHERE l.lineage_name = s.lineage_name
+                            AND l.lineage_id = m.state_id
+                            AND l.lineage_id <= s.state_id))
+                    AND NOT EXISTS
+                        (SELECT 1 FROM sde.SDE_versions q
+                         INNER JOIN sde.SDE_states qs ON qs.state_id = q.state_id
+                         WHERE ((q.name = 'DEFAULT' AND q.parent_name IS NULL)
+                                OR (q.name = v.parent_name AND q.owner = v.parent_owner))
+                           AND (m.state_id = qs.state_id OR EXISTS
+                                (SELECT 1 FROM sde.SDE_state_lineages ql
+                                 WHERE ql.lineage_name = qs.lineage_name
+                                   AND ql.lineage_id = m.state_id
+                                   AND ql.lineage_id <= qs.state_id))))
+       END AS unposted_states
+FROM sde.SDE_versions v
+LEFT JOIN sde.SDE_states s ON s.state_id = v.state_id"""
 
 # Hard stop on the iterative loop. The loop already terminates on its own
 # (a pass that deletes nothing ends it, and a cycle can never produce a leaf),
@@ -179,10 +224,13 @@ VERSION_FIELDS = ("name", "parent", "owner", "created", "replica")
 #   created datetime the version was created (None = unknown, never pruned)
 #   replica True when a registered replica uses it (never pruned); a dict
 #           without the key is not one
+#   unposted how many states hold edits that a delete would lose, None when
+#           the state tables cannot say; a dict without the key was not checked
 # --------------------------------------------------------------------------
 
 PruneResult = namedtuple("PruneResult",
-                         "passes failures versions_seen converged undated error anchors replicas")
+                         "passes failures versions_seen converged undated error anchors replicas "
+                         "unposted")
 
 
 class ToolError(Exception):
@@ -412,6 +460,12 @@ def select_candidates(versions, matcher, cutoff, only_versions=None, allow_ancho
     return out
 
 
+def holds_unposted(version):
+    """True when a delete could lose edits: the version was checked, and the
+    count is not zero. None (could not tell) is held back like a count."""
+    return "unposted" in version and version["unposted"] != 0
+
+
 def count_undated(versions, matcher, only_versions=None, allow_anchors=False):
     """How many versions select_candidates() would weigh but cannot date.
 
@@ -459,7 +513,7 @@ def prune(
                  called, and the tree is walked down in memory instead.
 
     Returns PruneResult(passes, failures, versions_seen, converged, undated,
-    error, anchors, replicas) where `passes` is a list of lists of version dicts, one entry per
+    error, anchors, replicas, unposted) where `passes` is a list of lists of version dicts, one entry per
     pass that removed anything, `converged` is False when the run stopped
     with work still outstanding, `undated` is count_undated() of the first
     read, `error` is the exception that stopped an applied run after it
@@ -467,7 +521,8 @@ def prune(
     of the first read, and `replicas` is count_replicas() of the first read.
     A replica anchor is a candidate only when allow_anchors is True, and a
     registered replica's version never is; held back, each still pins its
-    parent.
+    parent. `unposted` lists the versions that the last read would otherwise
+    prune, held back by holds_unposted().
     """
     # Validated here, not only in the CLI: this function is the
     # destructive-selection entry point, so the guard belongs where every
@@ -489,13 +544,13 @@ def prune(
     # One refusing must not hide the other.
     refused = set()
 
-    def pending():
+    def candidates_now(held):
         return [v for v in select_candidates(survivors, matcher, cutoff, only_versions,
                                              allow_anchors)
-                if qualified_name(v) not in refused]
+                if qualified_name(v) not in refused and holds_unposted(v) is held]
 
     for _ in range(int(max_passes)):
-        candidates = pending()
+        candidates = candidates_now(held=False)
         if not candidates:
             break
 
@@ -530,16 +585,16 @@ def prune(
                 # report lists them and the run exits 1 (left work), not 2
                 # (could not run) with nothing named.
                 return PruneResult(passes, failures, versions_seen, False, undated, exc,
-                                   anchors, replicas)
+                                   anchors, replicas, candidates_now(held=True))
 
     # The one convergence verdict. Work still pending means max_passes cut
     # the loop off, and main() turns that into a non-zero exit so an
     # incomplete --apply is never reported as success. Computed here, not in
     # the loop: the last allowed pass may take the last candidates without
     # ever running the empty pass that proves it.
-    converged = not pending()
+    converged = not candidates_now(held=False)
     return PruneResult(passes, failures, versions_seen, converged, undated, None, anchors,
-                       replicas)
+                       replicas, candidates_now(held=True))
 
 
 # --------------------------------------------------------------------------
@@ -904,6 +959,27 @@ def fetch_versions(workspace):
     return versions
 
 
+def mark_unposted(workspace, versions):
+    """Set "unposted" on each version from the state tables, or raise
+    ToolError when the answer is not one row per version. A version with no
+    row (created between the two reads) is marked None and held back."""
+    arcpy = _import_arcpy()
+    rows = arcpy.ArcSDESQLExecute(workspace).execute(UNPOSTED_QUERY)
+    if isinstance(rows, (list, tuple)) and rows and not isinstance(rows[0], (list, tuple)):
+        rows = [rows]
+    if not isinstance(rows, (list, tuple)) or not rows or any(len(r) != 3 for r in rows):
+        raise ToolError("cannot tell which versions hold unposted edits: the query over the state "
+                        "tables returned no usable rows. No version was deleted after this read. "
+                        "--allow-unposted skips the check.")
+    counts = {}
+    for owner, name, count in rows:
+        key = qualified_name({"owner": str(owner or "").strip(), "name": str(name).strip()})
+        counts[key] = None if count is None else int(count)
+    for v in versions:
+        v["unposted"] = counts.get(qualified_name(v))
+    return versions
+
+
 def make_deleter(workspace):
     """Return a delete callback bound to a real geodatabase."""
     arcpy = _import_arcpy()
@@ -1036,6 +1112,13 @@ def print_plan(result, args, workspace, cutoff, applied, exported_at=None, now=N
              " never pruned" % result.anchors)
     _say("  replica in use : %d matching version(s) that a registered replica uses,"
          " never pruned" % result.replicas)
+    if exported_at is not None:
+        unposted = "not checked, because a snapshot does not record states"
+    elif args.allow_unposted:
+        unposted = "NOT CHECKED (--allow-unposted); a version that holds them can be pruned"
+    else:
+        unposted = "%d version(s) held back" % len(result.unposted)
+    _say("  unposted edits : %s" % unposted)
     _say("")
 
     total = 0
@@ -1064,6 +1147,18 @@ def print_plan(result, args, workspace, cutoff, applied, exported_at=None, now=N
     elif not result.converged:
         _say("  INCOMPLETE: stopped at the %d-pass limit with work still" % MAX_PASSES)
         _say("  outstanding. Re-run to continue, or raise MAX_PASSES.")
+        _say("")
+
+    if result.unposted:
+        _say("  UNPOSTED: %d version(s) hold edits that are not in the parent or in DEFAULT,"
+             % len(result.unposted))
+        _say("  so they were not pruned. The run exits 1.")
+        for v in result.unposted:
+            count = v["unposted"]
+            _say("      %s  (%s)" % (qualified_name(v), "could not tell: the state tables do not"
+                 " describe it" if count is None else "%d state(s) with edits" % count))
+        _say("  Post the edits, or delete them on purpose with --only-versions and"
+             " --allow-unposted.")
         _say("")
 
     if result.undated:
@@ -1169,6 +1264,10 @@ class _FakeGdb(object):
                  db_client="sqlserver"):
         self.rows = [list(r) for r in rows]
         self.replicas = replicas
+        self.unposted = {}  # owner.name -> count; any other version holds none
+        self.unposted_answer = lambda: [
+            [r[2], r[0], self.unposted.get(qualified_name({"name": r[0], "owner": r[2]}), 0)]
+            for r in self.rows]
         self.sql = []
         self.events = []  # every call that reaches the server, in order
         self.deleted = []
@@ -1188,6 +1287,9 @@ class _FakeGdb(object):
                 if statement in DATABASE_QUERIES.values():
                     gdb.events.append(("database", statement))
                     return gdb.db_answer()
+                if statement == UNPOSTED_QUERY:
+                    gdb.events.append(("unposted", statement))
+                    return gdb.unposted_answer()
                 gdb.sql.append(("execute", statement))
                 gdb.events.append(("read", statement))
                 return gdb.answer()
@@ -3020,6 +3122,110 @@ def self_test():
               "the export counts an undated anchor and an undated replica version"
               "  <-- pinned defect")
 
+        # unposted edits, end to end
+        def unposted_gdb(**counts):
+            gdb = _FakeGdb([["DEFAULT", None, "sde", "2020-01-01 00:00:00"],
+                            ["SYNC_P", "DEFAULT", "crew1", "2025-01-01 00:00:00"],
+                            ["SYNC_EDITED", "SYNC_P", "crew1", "2025-01-01 00:00:00"],
+                            ["SYNC_DONE", "DEFAULT", "crew1", "2025-01-01 00:00:00"]])
+            gdb.unposted = {"crew1." + name: n for name, n in counts.items()}
+            return gdb
+
+        apply_argv = ["--workspace", "conn", "--apply", *GUARD]
+        gdb = unposted_gdb(SYNC_EDITED=2)
+        code, out = _run_cli(apply_argv, gdb.module)
+        check(code == 1 and gdb.deleted == ["crew1.SYNC_DONE"]
+              and "      crew1.SYNC_EDITED  (2 state(s) with edits)" in out
+              and "unposted edits : 1 version(s) held back" in out and "INCOMPLETE" not in out,
+              "an --apply keeps a version with unposted edits, and its parent, names it and exits 1"
+              "  <-- pinned defect")
+        gdb = unposted_gdb(SYNC_EDITED=2)
+        code, out = _run_cli(["--workspace", "conn"], gdb.module)
+        check(code == 1 and gdb.deleted == [] and "UNPOSTED: 1 version(s)" in out
+              and "  pass 1  -  1 leaf version(s)\n      crew1.SYNC_DONE\n\n" in out,
+              "the plan holds back the same version as the --apply  <-- pinned defect")
+        gdb = unposted_gdb(SYNC_EDITED=None)
+        code, out = _run_cli(apply_argv, gdb.module)
+        check(code == 1 and gdb.deleted == ["crew1.SYNC_DONE"]
+              and "crew1.SYNC_EDITED  (could not tell" in out,
+              "a version the state tables do not describe is held back  <-- pinned defect")
+        gdb = unposted_gdb()
+        gdb.unposted_answer = lambda: [r[:1] + r[1:2] + [0] for r in
+                                       ([v[2], v[0]] for v in gdb.rows) if r[1] != "SYNC_EDITED"]
+        code, out = _run_cli(apply_argv, gdb.module)
+        check(code == 1 and gdb.deleted == ["crew1.SYNC_DONE"]
+              and "crew1.SYNC_EDITED  (could not tell" in out,
+              "a version missing from the answer is held back  <-- pinned defect")
+        gdb = unposted_gdb()
+        code, out = _run_cli(apply_argv, gdb.module)
+        check(code == 0 and gdb.deleted == ["crew1.SYNC_DONE", "crew1.SYNC_EDITED", "crew1.SYNC_P"]
+              and "unposted edits : 0 version(s) held back" in out and "UNPOSTED" not in out
+              and [e[0] for e in gdb.events] == ["database", "read", "unposted", "delete", "delete",
+                                                 "read", "unposted", "delete", "read", "unposted"],
+              "the state tables are read again after every pass, and posted versions still go")
+        gdb = unposted_gdb(SYNC_EDITED=2)
+        code, out = _run_cli(apply_argv + ["--allow-unposted"], gdb.module)
+        check(code == 0 and "crew1.SYNC_EDITED" in gdb.deleted
+              and "unposted" not in [e[0] for e in gdb.events] and "NOT CHECKED" in out,
+              "--allow-unposted deletes the version, reads no state table and says so")
+        for answer in (False, True, None, [], [["crew1", "SYNC_DONE"]]):
+            gdb = unposted_gdb()
+            gdb.unposted_answer = lambda answer=answer: answer
+            code, out = _run_cli(apply_argv, gdb.module)
+            check(code == 1 and gdb.deleted == [] and "cannot tell which versions hold" in out,
+                  "a state query that answers %r deletes nothing  <-- pinned defect" % (answer,))
+        gdb = _FakeGdb([["DEFAULT", None, "sde", "2020-01-01 00:00:00"]])
+        gdb.unposted_answer = lambda: ["sde", "DEFAULT", 0]
+        code, out = _run_cli(["--workspace", "conn"], gdb.module)
+        check(code == 0, "a state answer of one bare row is read as one version")
+        for argv in (["--from-versions", anchor_path], ["--export-versions", "x.json",
+                                                        "--workspace", "conn"]):
+            gdb = unposted_gdb()
+            code, out = _run_cli(argv + ["--allow-unposted"], gdb.module)
+            check(code == 2 and "Drop --allow-unposted" in out and gdb.sql == [],
+                  "%s refuses --allow-unposted" % argv[0])
+        code, out = _run_cli(["--from-versions", anchor_path], None)
+        check(code == 0 and "unposted edits : not checked" in out,
+              "a snapshot plan says that it did not look for unposted edits")
+
+        # UNPOSTED_QUERY itself, on SQLite. States 1 (DEFAULT) and 2 to 7.
+        # Lineage A is 0-1-2-3, B is 0-1-4-5, C is 0-1-2-6. C leaves out the
+        # row for state 6 itself, and D (state 7) and Z (state 0) have no rows.
+        db = sqlite3.connect(":memory:")
+        db.execute("ATTACH ':memory:' AS sde")
+        db.executescript("""
+            CREATE TABLE sde.SDE_versions (name, owner, parent_name, parent_owner, state_id);
+            CREATE TABLE sde.SDE_states (state_id, lineage_name);
+            CREATE TABLE sde.SDE_state_lineages (lineage_name, lineage_id);
+            CREATE TABLE sde.SDE_mvtables_modified (state_id, registration_id);
+            INSERT INTO sde.SDE_states VALUES
+                (0,'Z'),(1,'A'),(2,'A'),(3,'A'),(4,'B'),(5,'B'),(6,'C'),(7,'D');
+            INSERT INTO sde.SDE_state_lineages VALUES
+                ('A',0),('A',1),('A',2),('A',3),('B',0),('B',1),('B',4),('C',0),('C',1),('C',2);
+            INSERT INTO sde.SDE_mvtables_modified VALUES (1,10),(2,10),(3,10),(3,11),(5,10),(6,10);
+            INSERT INTO sde.SDE_versions VALUES
+                ('DEFAULT','sde',NULL,NULL,1), ('BASE','c','DEFAULT','sde',0),
+                ('SAME','c','DEFAULT','sde',1), ('PARENT','c','DEFAULT','sde',2),
+                ('TWO','c','DEFAULT','sde',3), ('CHILD','c','PARENT','c',3),
+                ('EMPTY','c','DEFAULT','sde',4), ('TIP','c','DEFAULT','sde',5),
+                ('FORK','c','PARENT','c',6), ('NOLINE','c','DEFAULT','sde',7),
+                ('NOSTATE','c','DEFAULT','sde',99), ('OTHERS','c','PARENT','d',2),
+                ('TWIN','c','FORK','c',6),
+                ('DEFAULT','d','PARENT','c',3), ('SHADOW','c','DEFAULT','d',3);
+        """)
+        found = {(o, n): c for o, n, c in db.execute(UNPOSTED_QUERY)}
+        want = dict(BASE=0, SAME=0, PARENT=1, TWO=2, CHILD=1, EMPTY=0, TIP=1, FORK=1, NOLINE=None,
+                    NOSTATE=None, OTHERS=1, SHADOW=0, TWIN=0)
+        check({n: c for (o, n), c in found.items() if o == "c"} == want,
+              "the state query counts only edits missing from the parent and DEFAULT, and gives"
+              " NULL when the states are missing  <-- pinned defect")
+        db.execute("UPDATE sde.SDE_versions SET state_id=3 WHERE name='DEFAULT' AND owner='sde'")
+        found = {n: c for o, n, c in db.execute(UNPOSTED_QUERY) if o == "c"}
+        db.close()
+        check(found["TWO"] == found["CHILD"] == found["PARENT"] == 0 and found["TIP"] == 1,
+              "posting a version to DEFAULT clears its unposted edits, and no other version's"
+              "  <-- pinned defect")
+
         for prefix in ("--ap", "--appl"):
             gdb = _FakeGdb(live_rows)
             code, out = _run_cli(["--workspace", "conn", prefix], gdb.module)
@@ -3213,6 +3419,13 @@ def build_parser():
              "that a registered replica uses is never a candidate.",
     )
     p.add_argument(
+        "--allow-unposted",
+        action="store_true",
+        help="Do not look for unposted edits, so a version that holds them can be deleted. "
+             "Off by default: a live run holds back such a version, names it and exits 1. "
+             "Refused with --from-versions and --export-versions.",
+    )
+    p.add_argument(
         "--self-test",
         action="store_true",
         help="Run the built-in assertions and exit. No arcpy, no network, no credentials.",
@@ -3232,6 +3445,9 @@ def run_from_versions(args, now, cutoff):
     if args.expect_database is not None:
         raise ToolError("--from-versions reads a file, and a file has no database to check. "
                         "Drop --expect-database.")
+    if args.allow_unposted:
+        raise ToolError("--from-versions never looks for unposted edits, because a snapshot does "
+                        "not record states. Drop --allow-unposted.")
     try:
         exported_at, versions = read_snapshot(args.from_versions)
     except SnapshotError as exc:
@@ -3268,6 +3484,9 @@ def run_export(args, workspace, now, database=None):
             "--export-versions always writes every version, replica anchors included. "
             "Pass --allow-replica-anchors when you read the snapshot."
         )
+    if args.allow_unposted:
+        raise ToolError("--export-versions deletes nothing and never looks for unposted edits. "
+                        "Drop --allow-unposted.")
     if args.export_versions == workspace:
         # The typo that repeats the workspace. A connection string is not a
         # file yet, so the overwrite guard below would not stop it, and the
@@ -3391,8 +3610,12 @@ def _main(args):
 
     deleter = make_deleter(workspace) if args.apply else None
 
+    def fetch():
+        versions = fetch_versions(workspace)
+        return versions if args.allow_unposted else mark_unposted(workspace, versions)
+
     result = prune(
-        fetch=lambda: fetch_versions(workspace),
+        fetch=fetch,
         delete=deleter,
         pattern=args.prune_pattern,
         prune_days=args.prune_days,
@@ -3412,7 +3635,8 @@ def _main(args):
         raise
     # undated: a matching version that could not be dated was not assessed,
     # so "nothing to prune" would be a guess. Exit 0 means every one was.
-    return 1 if (result.failures or not result.converged or result.undated) else 0
+    return 1 if (result.failures or not result.converged or result.undated
+                 or result.unposted) else 0
 
 
 if __name__ == "__main__":

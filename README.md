@@ -24,7 +24,8 @@ matches. That version stays in use while the map is downloaded.
 gdbprune deletes only the versions that are leaves right now, re-reads the version table, and
 repeats until a pass finds nothing. It never deletes a version that `arcpy.da.ListReplicas`
 names as a registered replica's version. It never deletes a `SYNC_SEND` or `SYNC_RECEIVE`
-version unless you name a flag. Without `--apply` it prints the plan and deletes nothing.
+version unless you name a flag. It never deletes a version that holds unposted edits unless you
+name another. Without `--apply` it prints the plan and deletes nothing.
 
 **It refuses to delete unless the connected database name matches.** A live `--apply` needs
 `--expect-database NAME`. Before gdbprune reads the version table or deletes anything, it asks
@@ -52,7 +53,11 @@ features in the current edit session are replaced by their representations in th
 version." So the post sends the target's side of each conflict, and the delete then removes the
 version that held the other side. That sequence was not run against a geodatabase. If your stale versions might hold edits
 somebody wants, use that tool with the settings in [Reconcile order](#reconcile-order).
-gdbprune is for versions whose edits you have already decided to throw away.
+gdbprune is for versions whose edits are already posted, or that you have decided to throw away.
+
+**Versions that hold unposted edits are held back.** A live run reads the state tables. If a
+delete would lose edits, the version stays, the report names it, and the run exits `1`. Before
+1.5.0, such a version went with the rest. See [Unposted edits](#unposted-edits).
 
 **Versions that replication uses are held back.** A live run asks `arcpy.da.ListReplicas` for
 every replica it can see, including the replicas that sync-enabled feature services make for
@@ -64,7 +69,7 @@ replica system versions. gdbprune never makes one of those a candidate unless yo
 
 ```
 $ python gdbprune.py --self-test
-gdbprune 1.4.0 self-test (no arcpy, no network, no credentials)
+gdbprune 1.5.0 self-test (no arcpy, no network, no credentials)
 ------------------------------------------------------------------
 PASS  chain pass 1 selects exactly the leaf SYNC_C
 PASS  chain pass 1 does NOT select SYNC_B (has live child)
@@ -178,6 +183,10 @@ PASS  a run that cannot list the replicas deletes nothing and exits 1  <-- pinne
 ...
 PASS  a plan from the export holds back the replica versions too  <-- pinned defect
 ...
+PASS  an --apply keeps a version with unposted edits, and its parent, names it and exits 1  <-- pinned defect
+...
+PASS  the state query counts only edits missing from the parent and DEFAULT, and gives NULL when the states are missing  <-- pinned defect
+...
 PASS  a prefix of --apply (--ap) is refused, and nothing is read or deleted  <-- pinned defect
 ...
 PASS  a prefix of --allow-replica-anchors is refused  <-- pinned defect
@@ -189,10 +198,10 @@ PASS  a stand-in arcpy is removed afterwards, and a nested one restores the oute
 PASS  check(), raises() and refuses() really do record a failure  <-- pinned defect
 PASS  a failed assertion makes the self-test exit 1 and names it  <-- pinned defect
 ------------------------------------------------------------------
-378 assertions, 0 failed
+395 assertions, 0 failed
 ```
 
-The full run prints all 378 assertions. The `...` lines are where this block is cut. It takes
+The full run prints all 395 assertions. The `...` lines are where this block is cut. It takes
 about 0.3 s on plain CPython 3.13 with no arcpy installed, and exits 0.
 
 ## Requirements
@@ -220,18 +229,15 @@ For the arcpy modes, use ArcGIS Pro's Python:
 arcpy is imported inside the functions that touch a geodatabase, never at module scope, so
 `--from-versions` and `--self-test` run on any Python 3.9 or newer, on Windows or Linux.
 
-The same 378 assertions pass on each interpreter it has been run on for 1.4.0: CPython 3.13.2,
-3.12.10, 3.10.20 and 3.9.25 on Windows, ArcGIS Pro's Python 3.13.7 on Windows, and CPython 3.12.3
-on Ubuntu. 3.9 and 3.12 ran with `-W error`. On Ubuntu the same count also passes under three
-`TZ` settings: UTC, UTC-11 and UTC+14. The time-zone assertions use an offset that no zone
+The same 395 assertions pass on each interpreter it has been run on for 1.5.0: CPython 3.13.2,
+3.12.10, 3.11.15, 3.10.20 and 3.9.25 on Windows, and ArcGIS Pro's Python on Windows. 3.9, 3.10 and
+3.11 ran with `-W error`. Release 1.4.0 also passed on CPython 3.12.3 on Ubuntu, under three `TZ`
+settings: UTC, UTC-11 and UTC+14. The time-zone assertions use an offset that no zone
 uses. One assertion writes through a dangling symbolic link. On a Windows host that cannot
 create one (no Developer Mode, no admin rights), it prints a `SKIP` line instead, and the count
-is 376. Branch coverage excludes that `SKIP` branch with a `pragma: no cover` comment, because
+is 393. Branch coverage excludes that `SKIP` branch with a `pragma: no cover` comment, because
 a host that can create the link never runs it. Branch coverage was measured at 100% on Windows
-(1516 statements, 230 branches). On Ubuntu, a virtual environment that holds `coverage` also
-measured 100% branch coverage with 378 assertions. `pyflakes` reports nothing on both hosts, in
-that same virtual environment, because system `python3` on Ubuntu has no `pyflakes` or `coverage`
-module. `python -W error` compiles the file without a warning.
+(1622 statements, 256 branches). `pyflakes` reports nothing. `python -W error` compiles the file without a warning.
 
 The harness checks itself. A probe feeds six known failures through `check()`, `raises()` and
 `refuses()`. If fewer than six are recorded, the run fails even when `check()` itself is broken,
@@ -275,7 +281,7 @@ Anybody can then plan against that file, with any Python and no arcpy:
 ```
 $ python gdbprune.py --from-versions versions.json
 
-gdbprune 1.4.0  [DRY RUN - nothing is deleted]
+gdbprune 1.5.0  [DRY RUN - nothing is deleted]
   snapshot       : versions.json
   exported at    : 2026-10-07T06:15:00  (1 day(s) 14 hour(s) before this run)
   prune pattern  : %SYNC%
@@ -286,6 +292,7 @@ gdbprune 1.4.0  [DRY RUN - nothing is deleted]
   undated        : 0 matching version(s) with no readable creation time, never pruned
   replica anchors: 1 matching SYNC_SEND/SYNC_RECEIVE version(s) held back, never pruned
   replica in use : 1 matching version(s) that a registered replica uses, never pruned
+  unposted edits : not checked, because a snapshot does not record states
 
   pass 1  -  2 leaf version(s)
       "DOMAIN\fieldcrew".SYNC_TABLET_07
@@ -332,6 +339,7 @@ carry the times `01/02/2025 10:00:00 AM` and `2025-01-02 03:04:05 -05:00`. It as
 | `--expect-database NAME` | none | The exact name of the database the connection must reach, letter case included. **Required with a live `--apply`.** Checked, when given, in a live plan and in `--export-versions`. Refused with `--from-versions`. There is no environment variable for it. See [The wrong-database guard](#the-wrong-database-guard). |
 | `--apply` | **off** | Actually delete, or with `--export-versions` actually write the file. Without it, nothing is deleted or written. A live `--apply` also needs `--expect-database`. |
 | `--allow-replica-anchors` | **off** | Let `SYNC_SEND...` and `SYNC_RECEIVE...` replica system versions be candidates. Without it they are never pruned, whatever the pattern or `--only-versions` says. It never releases a version that a registered replica uses. Refused with `--export-versions`. |
+| `--allow-unposted` | **off** | Do not look for unposted edits, so a version that holds them can be deleted. Refused with `--from-versions` and `--export-versions`. See [Unposted edits](#unposted-edits). |
 | `--self-test` | off | Run the built-in assertions and exit. |
 
 A flag must be typed in full. argparse would otherwise accept a prefix, so `--ap` would mean
@@ -351,6 +359,7 @@ there.
 
 - a version refused to delete
 - the run stopped at the pass limit
+- a version was held back because it holds unposted edits (`UNPOSTED`)
 - a matching version had no readable creation time, so it was not assessed (`UNDATED`)
 - re-reading the table after an `--apply` pass failed. The run prints `STOPPED`, lists the
   versions it had deleted, and tries nothing more.
@@ -461,7 +470,7 @@ was given)` in its place.
 ```
 $ gdbprune.py --workspace prod.sde --apply --expect-database GIS_PROD
 
-gdbprune 1.4.0  [APPLY - versions are being deleted]
+gdbprune 1.5.0  [APPLY - versions are being deleted]
   workspace      : prod.sde
   database       : GIS_PROD  (matches --expect-database)
   prune pattern  : %SYNC%
@@ -705,6 +714,52 @@ orphaned due to unregistering the replica", and then compresses. Such an orphan 
 `--allow-replica-anchors` is for. First confirm with `ListReplicas` that no replica remains.
 Then name the orphan in `--only-versions` and pass the flag.
 
+## Unposted edits
+
+A version can match the pattern and be old and still hold work that nobody posted. Deleting it
+deletes that work. So each time a live run reads the version table, it also asks the state
+tables which versions hold edits that a delete would lose.
+
+A state counts when all of these are true:
+
+- it is on the lineage of the version (`SDE_states`, `SDE_state_lineages`)
+- it changed at least one table (`SDE_mvtables_modified`)
+- it is not on the lineage of the parent version, and not on the lineage of `DEFAULT`
+
+A version with one or more such states is held back, in the plan and in the `--apply`. It still
+pins its parent. The other versions are pruned as usual, and the run exits `1`:
+
+```
+  unposted edits : 1 version(s) held back
+
+  pass 1  -  1 leaf version(s)
+      crew1.SYNC_DONE
+
+  UNPOSTED: 1 version(s) hold edits that are not in the parent or in DEFAULT,
+  so they were not pruned. The run exits 1.
+      crew1.SYNC_EDITED  (2 state(s) with edits)
+  Post the edits, or delete them on purpose with --only-versions and --allow-unposted.
+```
+
+If the state tables do not describe a version, the line says `could not tell`, and the version is
+held back too. If the query fails or returns no usable rows, nothing more is deleted and the run
+exits `1`.
+
+What the check does not tell you:
+
+- **The count is states, not rows.** It says that edits are there, not what they are. Use
+  [reconverify](https://github.com/uhsear/reconverify) to list the rows.
+- **It can hold back a version with nothing to lose.** An edit that was undone by a later edit
+  still counts. So does an edit that was posted only to a grandparent that is not `DEFAULT`.
+- **A posted edit counts as posted even when a conflict was settled against it.** See
+  [Reconcile order](#reconcile-order).
+- **A snapshot does not record states.** A `--from-versions` plan says `not checked`, and can list
+  a version that the live run then holds back.
+
+The query was run on SQL Server 2022, PostgreSQL 16 and SQLite, over the same small synthetic
+tables, and gave the same answer on each. It was not run on a geodatabase that ArcGIS created,
+or on tables of production size.
+
 ## Reconcile order
 
 gdbprune throws edits away. When the edits in some stale versions must survive, reconcile and
@@ -778,8 +833,8 @@ Real refusals, not a wishlist.
 
 1. **Branch versioning is not supported and will not be.** Different system table,
    different API, different failure modes. This tool reads `sde.SDE_versions` only.
-2. **No reconcile, post, or compress.** Deleting versions is the whole job. Unposted
-   edits in a pruned version go with it, and the space those deletes free is reclaimed
+2. **No reconcile, post, or compress.** Deleting versions is the whole job. With
+   `--allow-unposted`, unposted edits in a pruned version go with it. The space those deletes free is reclaimed
    by a compress you still have to run yourself.
 3. **One workspace per run.** No cross-database or multi-connection mode. Point it at
    another `.sde` and run it again.
